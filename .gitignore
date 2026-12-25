@@ -1,0 +1,22 @@
+# Local sessions, thinking logs and metrics (keep on local machine only)
+.aiat/
+sessions/
+streams/
+*.log
+*.wire.jsonl
+
+# Local credentials / settings
+settings.json
+*.token
+*.key
+.env
+.env.*
+
+# Python cache (if any helper scripts are used)
+__pycache__/
+*.py[cod]
+
+# OS / Editor
+Thumbs.db
+.vscode/
+.idea/
