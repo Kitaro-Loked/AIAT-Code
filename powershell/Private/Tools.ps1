@@ -113,7 +113,7 @@ function Invoke-AIATStdioRpc($Entry, [string]$Method, $Params, [int]$TimeoutSec 
     $id = [int]$Entry.NextId
     Send-AIATStdioLine $Entry @{ jsonrpc = '2.0'; id = $id; method = $Method; params = $Params }
 
-    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    $deadline = if ($TimeoutSec -gt 0) { [DateTime]::UtcNow.AddSeconds($TimeoutSec) } else { [DateTime]::MaxValue }
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($Entry.Proc.HasExited) { throw "MCP [$($Entry.Name)] process exited (code $($Entry.Proc.ExitCode))" }
         # 每次循环只调用一次 ReadLineAsync；若超时未完成则不再重复调用导致流状态错乱
@@ -220,7 +220,7 @@ function Get-AIATBuiltinTools {
            props = @{ path = @{ type = 'string' }; content = @{ type = 'string' } }
            req = @('path', 'content'); safe = $false },
         @{ name = 'run_shell'; desc = '执行 PowerShell 命令并返回标准输出与退出码。命令型操作，受权限模式约束。'
-           props = @{ command = @{ type = 'string' }; timeout_sec = @{ type = 'integer'; default = 30 } }
+           props = @{ command = @{ type = 'string' }; timeout_sec = @{ type = 'integer'; default = 0; description = '超时秒数；0=不限时长直到命令跑完' } }
            req = @('command'); safe = $false }
     )
     $out = @()
@@ -267,18 +267,18 @@ function Invoke-AIATBuiltinTool {
             [void]$sb.AppendLine("# $fp (lines $start-$end of $total)")
             for ($i = $start; $i -le $end; $i++) {
                 $t = $lines[$i - 1]
-                if ($t.Length -gt 500) { $t = $t.Substring(0, 500) + '...' }
+                if ($script:AIATToolLineMax -gt 0 -and $t.Length -gt $script:AIATToolLineMax) { $t = $t.Substring(0, $script:AIATToolLineMax) + '...' }
                 [void]$sb.AppendLine(("{0,5}| {1}" -f $i, $t))
             }
             $res = $sb.ToString()
-            if ($res.Length -gt 16000) { $res = $res.Substring(0, 16000) + "`n...[truncated]" }
+            if ($script:AIATToolMaxChars -gt 0 -and $res.Length -gt $script:AIATToolMaxChars) { $res = $res.Substring(0, $script:AIATToolMaxChars) + "`n...[已按用户设置截断，/limits 可调整]" }
             return $res
         }
         'list_dir' {
             $dir = & $resolvePath $a['path']
             if (-not (Test-Path $dir)) { return "ERROR: dir not found: $dir" }
             $pat = if ($a['pattern']) { [string]$a['pattern'] } else { '*' }
-            $items = Get-ChildItem $dir -Filter $pat -Force -ErrorAction SilentlyContinue | Select-Object -First 300
+            $items = Get-ChildItem $dir -Filter $pat -Force -ErrorAction SilentlyContinue 
             $rows = @("# dir: $dir")
             foreach ($it in $items) {
                 if ($it.PSIsContainer) { $rows += "[DIR]  $($it.Name)" }
@@ -300,10 +300,10 @@ function Invoke-AIATBuiltinTool {
                         $ln = $x.Line.Trim()
                         if ($ln.Length -gt 180) { $ln = $ln.Substring(0, 180) }
                         $hits += "$($f.FullName):$($x.LineNumber): $ln"
-                        if ($hits.Count -ge 120) { break }
+                        if ($script:AIATGrepMaxHits -gt 0 -and $hits.Count -ge $script:AIATGrepMaxHits) { break }
                     }
                 } catch { }
-                if ($hits.Count -ge 120) { break }
+                if ($script:AIATGrepMaxHits -gt 0 -and $hits.Count -ge $script:AIATGrepMaxHits) { break }
             }
             if (-not $hits.Count) { return "No matches for /$pat/ in $dir ($inc)" }
             return ($hits -join "`n")
@@ -318,8 +318,9 @@ function Invoke-AIATBuiltinTool {
         }
         'run_shell' {
             $cmd = [string]$a['command']
-            $to = 30
-            if ($a.ContainsKey('timeout_sec') -and $a['timeout_sec']) { $to = [Math]::Min(120, [int]$a['timeout_sec']) }
+            $to = 0
+            if ($a.ContainsKey('timeout_sec') -and $null -ne $a['timeout_sec'] -and "$($a['timeout_sec'])" -ne '') { $to = [int]$a['timeout_sec'] }
+            elseif ($script:AIATToolTimeoutSec -gt 0) { $to = [int]$script:AIATToolTimeoutSec }
             # 写入临时脚本文件执行，彻底避免多层引号转义破坏命令；带超时强杀
             $tmp = Join-Path $env:TEMP ("aiat_cmd_" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
             $wrap = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`r`n`$OutputEncoding=[System.Text.Encoding]::UTF8`r`n`$env:PYTHONIOENCODING='utf-8'`r`nSet-Location -LiteralPath '$($script:WorkDir -replace "'", "''")'`r`n" + $cmd + "`r`nexit `$LASTEXITCODE"
@@ -339,14 +340,18 @@ function Invoke-AIATBuiltinTool {
                 $p = [System.Diagnostics.Process]::Start($psi)
                 $outT = $p.StandardOutput.ReadToEndAsync()
                 $errT = $p.StandardError.ReadToEndAsync()
-                if (-not $p.WaitForExit($to * 1000)) {
-                    try { $p.Kill() } catch { }
-                    return "ERROR: command timed out after ${to}s`n$($outT.Result)"
+                if ($to -gt 0) {
+                    if (-not $p.WaitForExit($to * 1000)) {
+                        try { $p.Kill() } catch { }
+                        return "ERROR: command timed out after ${to}s (模型可自行设置更大的 timeout_sec 或设 0 表示不限时)`n$($outT.Result)"
+                    }
+                } else {
+                    $p.WaitForExit()
                 }
                 $out = $outT.Result + $errT.Result
             } catch { $out = $_.Exception.Message }
             finally { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
-            if ($out.Length -gt 12000) { $out = $out.Substring(0, 12000) + "`n...[truncated]" }
+            if ($script:AIATToolMaxChars -gt 0 -and $out.Length -gt $script:AIATToolMaxChars) { $out = $out.Substring(0, $script:AIATToolMaxChars) + "`n...[已按用户设置截断]" }
             return "command: $cmd`n$($out.Trim())"
         }
         default {
@@ -358,7 +363,8 @@ function Invoke-AIATBuiltinTool {
                     if (-not $srv.CallMap.ContainsKey($Name)) { continue }
                     $realName = $srv.CallMap[$Name]
                     if ($srv.Type -eq 'stdio') {
-                        $res = Invoke-AIATStdioRpc $srv 'tools/call' @{ name = $realName; arguments = $a } 90
+                        $mcpTo = 0; if ($script:AIATMcpTimeoutSec) { $mcpTo = [int]$script:AIATMcpTimeoutSec }
+                        $res = Invoke-AIATStdioRpc $srv 'tools/call' @{ name = $realName; arguments = $a } $mcpTo
                         $parts = @()
                         foreach ($c in $res.content) { if ($c.text) { $parts += [string]$c.text } }
                         $txt = $parts -join "`n"

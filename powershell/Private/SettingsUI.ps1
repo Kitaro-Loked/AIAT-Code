@@ -330,6 +330,8 @@ function Invoke-AIATSettingsMenu {
                 break
             }
             'storage' { [void](Set-AIATStorageDirectory $AppState $v); return $true }
+            'steps' { $AppState.MaxAgentSteps = [int]$v; break }
+            'tooltimeout' { $AppState.ToolTimeoutSec = [int]$v; $script:AIATToolTimeoutSec = [int]$v; break }
             default {
                 Write-Line (C '可快捷设置的项: protocol | url | port | key | model | effort | ctx | out | context <ctx> <out> | storage' 'Yellow')
                 Show-AIATSettingsOverview $AppState

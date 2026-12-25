@@ -27,7 +27,7 @@ function New-AIATContext {
         SystemPrompt  = $SystemPrompt
         BudgetTokens  = $(if ($BudgetTokens -gt 0) { [int64]$BudgetTokens } else { [int64]131072 })
         KeepTurns     = $KeepTurns
-        MaxMessages   = 4000
+        MaxMessages   = 0
         Messages      = New-Object System.Collections.ArrayList
         Summary       = ''
         Compactions   = 0
@@ -135,13 +135,36 @@ function Invoke-AIATCompaction {
         $Ctx,
         [string]$Reason = 'auto',
         [string]$ExtraInstruction = '',
-        $SummarizerFn = $null
+        $SummarizerFn = $null,
+        [int]$KeepTurnsOverride = 0
     )
     $groups = Group-AIATMessagesByUserTurn $Ctx.Messages
-    if ($groups.Count -le [Math]::Max(1, $Ctx.KeepTurns)) {
-        return @{ ok = $false; message = '当前可折叠的对话组不足，无需压缩' }
+    $effKeep = if ($KeepTurnsOverride -gt 0) { $KeepTurnsOverride } else { [Math]::Max(1, $Ctx.KeepTurns) }
+    if ($groups.Count -le $effKeep) {
+        # 单轮超长工具循环兜底：保留最近最多 10 条且从 user 消息起始，折叠更早部分
+        $totalM = $Ctx.Messages.Count
+        if ($totalM -le 8) { return @{ ok = $false; message = '当前可折叠的对话组不足，无需压缩' } }
+        $startIdx = [Math]::Max(0, $totalM - 10)
+        while ($startIdx -gt 0 -and $startIdx -lt $totalM -and $Ctx.Messages[$startIdx]['role'] -ne 'user') { $startIdx++ }
+        if ($startIdx -le 0 -or $startIdx -ge $totalM - 1) {
+            $startIdx = 0
+            while ($startIdx -lt $totalM -and $Ctx.Messages[$startIdx]['role'] -ne 'user') { $startIdx++ }
+            if ($startIdx -le 0) { return @{ ok = $false; message = '当前无可安全折叠的历史段' } }
+        }
+        $headMsgs = @($Ctx.Messages[0..($startIdx - 1)])
+        $tailMsgs = @($Ctx.Messages[$startIdx..($totalM - 1)])
+        $newSummary = if ($SummarizerFn) { try { & $SummarizerFn $headMsgs } catch { '' } } else { '' }
+        if (-not $newSummary) { $newSummary = "已折叠早前 " + $headMsgs.Count + " 条工具/对话记录（保留最近上下文原文）。" }
+        $mergedSum = if ($Ctx.Summary) { $Ctx.Summary + "`n`n" + $newSummary } else { $newSummary }
+        $Ctx.Summary = $mergedSum
+        $Ctx.Messages = New-Object System.Collections.ArrayList
+        foreach ($tm in $tailMsgs) { [void]$Ctx.Messages.Add($tm) }
+        $Ctx.Compactions = [int]$Ctx.Compactions + 1
+        Save-AIATContext $Ctx
+        Write-Line (C ("  ↻ 单轮长任务上下文保护：折叠早前 $($headMsgs.Count) 条记录，保留最近 $($tailMsgs.Count) 条原文继续执行") 'Magenta')
+        return @{ ok = $true; folded = 1; before = 0; after = 0 }
     }
-    $keepN = [Math]::Max(1, $Ctx.KeepTurns)
+    $keepN = if ($KeepTurnsOverride -gt 0) { $KeepTurnsOverride } else { [Math]::Max(1, $Ctx.KeepTurns) }
     $foldCount = $groups.Count - $keepN
     $foldMsgs = New-Object System.Collections.ArrayList
     for ($i = 0; $i -lt $foldCount; $i++) {

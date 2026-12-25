@@ -24,7 +24,7 @@ function Initialize-AIATReadLine {
 
         $global:AIATSlashCommandList = @(
             '/help', '/settings', '/config', '/models', '/model', '/profile', '/profiles',
-            '/effort', '/storage', '/compact', '/context', '/think', '/mode',
+            '/steps', '/limits', '/steps', '/limits', '/effort', '/storage', '/compact', '/context', '/think', '/mode',
             '/tools', '/mcp', '/stats',
             '/clear', '/save', '/sessions', '/exit'
         )

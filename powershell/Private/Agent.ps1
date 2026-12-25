@@ -55,7 +55,7 @@ function Invoke-AIATSlashCommand {
                 ('上下文 / 指标 / 思考查看:'),
                 ('  /context               查看上下文窗口、预算、实时占有率(%)、最大输出与 M Token'),
                 ('  /stats                 查看会话累计 M Token、输出速度、缓存命中率与压缩次数'),
-                ('  /compact [补充要求]     立即手动压缩上下文（默认预算=最大上下文，85%自动压缩）'),
+                ('  /compact [补充要求]     立即手动压缩上下文（默认贴近模型最大窗口自动压缩）'),
                 ('  /think [full|compact|none]  切换思考过程显示方式；不带参数时展开上一轮完整思考'),
                 (''),
                 ('工具 / MCP:'),
@@ -66,7 +66,9 @@ function Invoke-AIATSlashCommand {
                 ('  /exit  (或 /q)         退出 CLI'),
                 (''),
                 ('快捷操作:'),
-                ('  !<命令>                直接执行 PowerShell 命令，如 !dir Experts'),
+                ('  /steps [N]              工具调用轮次上限（默认 0 = 完全不限次数）'),
+                ('  /limits [tool_timeout 秒 | result_chars 字符]  查看/设置工具超时与返回截断(默认全不限)'),
+                ('  !<命令>                直接执行 PowerShell 命令')
                 ('  Shift+Enter / Alt+Enter 换行多行输入；Enter 发送；Ctrl+D 退出')
             ) -BorderColor 'Cyan'
             return $true
@@ -201,11 +203,36 @@ function Invoke-AIATSlashCommand {
             }
             return $true
         }
+        '/steps' {
+            if ($arg -match '^\d+$') {
+                $AppState.MaxAgentSteps = [int]$arg
+            } else {
+                Write-Line ('  当前工具调用轮次上限: ' + (C $(if ([int]$AppState.MaxAgentSteps -le 0) { '不限次数 (∞)' } else { [string]$AppState.MaxAgentSteps }) 'BrightGreen') + '   设置: /steps 0 (不限) 或 /steps 50')
+            }
+            return $true
+        }
+        '/limits' {
+            if ($arg -match '^(tool_timeout|timeout)\s+(\d+)$') { $AppState.ToolTimeoutSec = [int]$Matches[2]; $script:AIATToolTimeoutSec = [int]$Matches[2] }
+            elseif ($arg -match '^(result_chars|chars)\s+(\d+)$') { $AppState.ToolResultMaxChars = [int]$Matches[2]; $script:AIATToolMaxChars = [int]$Matches[2] }
+            elseif ($arg -match '^(compact|auto_compact)\s+(on|off|true|false)$') { $AppState.AutoCompact = ($Matches[2] -in 'on','true') }
+            elseif ($arg -match '^(ratio|compact_ratio)\s+([0-9.]+)$') { $AppState.CompactAtRatio = [double]$Matches[2] }
+            $ttxt = if ($AppState.ToolTimeoutSec -gt 0) { "$($AppState.ToolTimeoutSec)s" } else { '不限时(直到命令结束)' }
+            $ct = if ($null -ne $AppState.ToolResultMaxChars -and [int]$AppState.ToolResultMaxChars -gt 0) { "$($AppState.ToolResultMaxChars) chars" } else { '不截断(完整返回)' }
+            $cstate = if ($AppState.AutoCompact -eq $false) { '关闭(仅在窗口物理写满时报错后重试压缩)' } else { '开启(约 ' + $(if ($AppState.CompactAtRatio -gt 0) { [int]($AppState.CompactAtRatio*100) } else { 92 }) + '% 窗口占比时压缩)' }
+            Draw-Box -Title ' AIAT 自由度 / 限制设置（默认全部不限） ' -Lines @(
+                ("工具调用轮次上限 : " + $(if ([int]$AppState.MaxAgentSteps -le 0) { '不限次数 (∞)   /steps <数字> 可设上限' } else { "$($AppState.MaxAgentSteps)   (/steps 0 解除)" })),
+                ("Shell 命令超时   : " + $ttxt + "   (/limits timeout <秒> 修改，0=不限)"),
+                ("工具返回截断     : " + $ct + "   (/limits chars <字符数> 修改，0=不截断)"),
+                ("上下文自动保护   : " + $cstate + "   (/limits ratio 0.95 调整占比)"),
+                ("权限模式         : " + $AppState.PermMode + "   (/mode auto 自动执行全部工具)")
+            ) -BorderColor 'Green'
+            return $true
+        }
         '/clear' {
             $oldStorage = $AppState.StorageDir
             $AppState.Context = New-AIATContext -SystemPrompt $Ctx.SystemPrompt -BudgetTokens $Ctx.BudgetTokens -KeepTurns $Ctx.KeepTurns `
                 -StorageDir $oldStorage -SaveSession $Ctx.SaveSession -SaveWireLog $Ctx.SaveWireLog
-            $AppState.Context.MaxMessages = 4000
+            $AppState.Context.MaxMessages = 0
             $AppState.LastThinking = ''
             Write-Line (C '  已开启新会话（保留当前模型/上下文窗口/存储目录设置，旧文件仍保留在存储目录中）。' 'Green')
             return $true
@@ -250,10 +277,14 @@ function Invoke-AIATAgentTurn {
     $Ctx.Turns = [int]$Ctx.Turns + 1
     Save-AIATContext $Ctx
 
+    # MaxAgentSteps: 0 或负数 = 不限工具调用轮次（AIAT 高自由度默认）
     $maxSteps = [int]$AppState.MaxAgentSteps
     $tools = if ($AppState.ToolsEnabled) { @(Get-AIATBuiltinTools -Mode $AppState.PermMode) } else { @() }
 
-    for ($step = 1; $step -le $maxSteps; $step++) {
+    $script:AIATToolTimeoutSec = if ($AppState.ToolTimeoutSec) { [int]$AppState.ToolTimeoutSec } else { 0 }
+    $script:AIATToolMaxChars = if ($null -ne $AppState.ToolResultMaxChars) { [int]$AppState.ToolResultMaxChars } else { 0 }
+
+    for ($step = 1; ($maxSteps -le 0 -or $step -le $maxSteps); $step++) {
         $R = New-AIATStreamRenderer -Mode $AppState.ThinkDisplay -AppState $AppState
         $R.TurnBaseTotal = [int64]$Ctx.TotalPrompt + [int64]$Ctx.TotalOut
         $R.PromptTokEst = Estimate-AIATContextTokens $Ctx
@@ -263,22 +294,73 @@ function Invoke-AIATAgentTurn {
         $protoLabel = $AppState.Protocol
         $urlShow = Resolve-AIATChatUrl $AppState.Profile
         $outMaxTxt = ('{0:N0}' -f [int64]$AppState.MaxOutputTokens)
-        Write-Line ('  ' + (C '● AIAT' 'BrightCyan') + (C (" · $protoLabel · effort=$($AppState.Effort) · 最大输出 $outMaxTxt") 'Gray') + $(if ($step -gt 1) { (C "  [工具轮次 $step/$maxSteps]" 'DarkGray') } else { '' }))
+        Write-Line ('  ' + (C '● AIAT' 'BrightCyan') + (C (" · $protoLabel · effort=$($AppState.Effort) · 最大输出 $outMaxTxt") 'Gray') + $(if ($step -gt 1) { $roundTxt = if ($maxSteps -le 0) { "  [工具轮次 $step · 不限]" } else { "  [工具轮次 $step/$maxSteps]" }; (C $roundTxt 'DarkGray') } else { '' }))
 
         try {
+            # 工具循环内的上下文保护：只按模型真实窗口占比触发（不限制工具步数）
+            if ($AppState.AutoCompact -ne $false -and $Ctx.Messages.Count -gt 2) {
+                $inRatio = if ($AppState.CompactAtRatio -gt 0) { [double]$AppState.CompactAtRatio } else { 0.92 }
+                $inWin = [int64]$AppState.ContextWindow
+                if ($inWin -le 0) { $inWin = 128000 }
+                $inBud = [int64]$Ctx.BudgetTokens
+                if ($inBud -gt 0 -and $inBud -lt $inWin) { $inWin = $inBud }
+                $inEst = Estimate-AIATContextTokens $Ctx
+                if ($inEst -gt [int64]($inWin * $inRatio)) {
+                    Write-Line (C "  ↻ 工具循环上下文占用约 $([Math]::Round($inEst*100.0/$inWin,1))%，自动折叠早期历史后继续（不中断任务）..." 'Yellow')
+                    [void](Invoke-AIATCompaction -Ctx $Ctx -Reason 'auto-loop' -SummarizerFn { param($m) Invoke-AIATSummarizerCall $AppState $m }.GetNewClosure())
+                    Save-AIATContext $Ctx
+                }
+            }
             $msgs = Get-AIATMessages $Ctx
             $res = Invoke-AIATStream -AppState $AppState -Messages $msgs -Tools $tools -Effort $AppState.Effort -MaxTokens $AppState.MaxOutputTokens -Renderer $R
         } catch {
+            $errMsg = $_.Exception.Message
+            $eml = $errMsg.ToLowerInvariant()
+            # 上游报上下文超限：自动压缩历史并重试，不打断连续工作流
+            if (($eml.Contains('context_length') -or $eml.Contains('maximum context') -or $eml.Contains('context window') -or $eml.Contains('too many tokens') -or $eml.Contains('max context')) -and $Ctx.Messages.Count -gt 2 -and -not $Ctx['__ctxRetried']) {
+                $Ctx['__ctxRetried'] = $true
+                Write-Line (C '  ↻ 上游返回上下文超限，自动压缩早期历史并立即重试本轮请求...' 'Yellow')
+                try {
+                    [void](Invoke-AIATCompaction -Ctx $Ctx -Reason 'overflow-retry' -KeepTurnsOverride 2 -SummarizerFn { param($m) Invoke-AIATSummarizerCall $AppState $m }.GetNewClosure())
+                } catch {
+                    # 兜底硬截断最早的一半非系统消息（按完整 user 轮次组切，避免拆散 tool_calls）
+                    $groupsAll = @(Group-AIATMessagesByUserTurn $Ctx.Messages)
+                    if ($groupsAll.Count -gt 1) {
+                        $dropN = [Math]::Max(1, [int][Math]::Ceiling($groupsAll.Count / 2.0))
+                        $keepMsgs = New-Object System.Collections.ArrayList
+                        for ($gi = $dropN; $gi -lt $groupsAll.Count; $gi++) { foreach ($gm in $groupsAll[$gi]) { [void]$keepMsgs.Add($gm) } }
+                        $Ctx.Messages = $keepMsgs
+                    }
+                }
+                Save-AIATContext $Ctx
+                $step--  # 重试不占工具轮次计数
+                continue
+            }
+            # 工具长循环中的瞬时网络/上游错误自动退避重试（默认最多重试 5 次，不消耗工具轮次）
+            $isTransient = ($eml.Contains('429') -or $eml.Contains('500') -or $eml.Contains('502') -or $eml.Contains('503') -or $eml.Contains('504') -or $eml.Contains('overload') -or $eml.Contains('rate limit') -or $eml.Contains('timeout') -or $eml.Contains('connection') -or $eml.Contains('timed out'))
+            $tryCount = [int]$Ctx['__transientRetried']
+            if ($isTransient -and $tryCount -lt 5) {
+                $tryCount++
+                $Ctx['__transientRetried'] = $tryCount
+                $waitSec = [Math]::Min(15, 2 * $tryCount)
+                if ($R) { Clear-AIATHudLine $R }
+                Write-Line (C ("  ↻ 上游临时繁忙/网络波动，$waitSec 秒后自动重试第 $tryCount/5 次（不影响当前进度）...") 'Yellow')
+                Start-Sleep -Seconds $waitSec
+                $step--
+                continue
+            }
             if ($R) { Clear-AIATHudLine $R }
             Complete-AIATLiveStreamFile $AppState
             Write-Line ''
-            Write-Line (C ("  请求失败: " + $_.Exception.Message) 'Red')
+            Write-Line (C ("  请求失败: " + $errMsg) 'Red')
             if ($step -eq 1) {
                 [void]$Ctx.Messages.RemoveAt($Ctx.Messages.Count - 1)
                 Save-AIATContext $Ctx
             }
             return $false
         }
+        if ($Ctx.ContainsKey('__ctxRetried')) { $Ctx.Remove('__ctxRetried') }
+        if ($Ctx.ContainsKey('__transientRetried')) { $Ctx.Remove('__transientRetried') }
 
         Complete-AIATAnswerBlock $R
         Clear-AIATHudLine $R
@@ -360,7 +442,7 @@ function Invoke-AIATAgentTurn {
         Save-AIATContext $Ctx
         $tools = if ($AppState.ToolsEnabled) { @(Get-AIATBuiltinTools -Mode $AppState.PermMode) } else { @() }
     }
-    Write-Line (C ("  已达到最大工具调用步数 $maxSteps，暂停工具循环。") 'Yellow')
+    if ($maxSteps -gt 0) { Write-Line (C ("  已执行到用户设定的工具轮次上限 $maxSteps（默认 0 为不限）。可用 /steps 0 解除限制。") 'Yellow') }
     Save-AIATContext $Ctx
     return $true
 }

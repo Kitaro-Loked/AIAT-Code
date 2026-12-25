@@ -30,7 +30,9 @@ param(
     [switch]$ConnectMcp,
     [switch]$NoTools,
     [switch]$NoBanner,
-    [switch]$NoHud
+    [switch]$NoHud,
+    [int]$MaxAgentSteps = 0,
+    [int]$ToolTimeoutSec = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,4 +42,4 @@ Import-Module $modPath -Force
 Start-AIAT -Prompt $Prompt -Once:$Once -Protocol $Protocol -Effort $Effort -Model $Model -BaseUrl $BaseUrl -Port $Port `
     -ApiKey $ApiKey -Profile $Profile -ContextWindow $ContextWindow -ContextBudgetTokens $ContextBudgetTokens `
     -MaxOutputTokens $MaxOutputTokens -FixedLimits:$FixedLimits -StorageDir $StorageDir -SettingsFile $SettingsFile `
-    -Mode $Mode -ThinkDisplay $ThinkDisplay -ConnectMcp:$ConnectMcp -NoTools:$NoTools -NoBanner:$NoBanner -NoHud:$NoHud
+    -Mode $Mode -ThinkDisplay $ThinkDisplay -ConnectMcp:$ConnectMcp -NoTools:$NoTools -NoBanner:$NoBanner -NoHud:$NoHud -MaxAgentSteps $MaxAgentSteps -ToolTimeoutSec $ToolTimeoutSec

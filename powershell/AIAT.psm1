@@ -48,7 +48,8 @@ function Start-AIAT {
         [ValidateSet('full', 'compact', 'none')]
         [string]$ThinkDisplay = 'full',
         [int]$KeepTurns = 4,
-        [int]$MaxAgentSteps = 12,
+        [int]$MaxAgentSteps = 0,
+        [int]$ToolTimeoutSec = 0,
         [switch]$NoTools,
         [switch]$ConnectMcp,
         [switch]$NoBanner,
@@ -124,6 +125,10 @@ function Start-AIAT {
             ThinkDisplay      = $ThinkDisplay
             ToolsEnabled      = (-not $NoTools)
             MaxAgentSteps     = $MaxAgentSteps
+            ToolTimeoutSec    = $ToolTimeoutSec
+            AutoCompact       = $true
+            CompactAtRatio    = 0.92
+            ToolResultMaxChars = 0
             Context           = $ctxObj
             LastThinking      = ''
             StorageDir        = $rootStore
