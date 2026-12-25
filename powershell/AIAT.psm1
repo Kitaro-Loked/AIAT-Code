@@ -126,8 +126,9 @@ function Start-AIAT {
             ToolsEnabled      = (-not $NoTools)
             MaxAgentSteps     = $MaxAgentSteps
             ToolTimeoutSec    = $ToolTimeoutSec
-            AutoCompact       = $true
-            CompactAtRatio    = 0.92
+            AutoCompact       = ([bool]$settings.Compact['Enabled'])
+            CompactAtRatio    = [double]$settings.Compact['ThresholdRatio']
+            CompactRetainRatio = [double]$settings.Compact['RetainRatio']
             ToolResultMaxChars = 0
             Context           = $ctxObj
             LastThinking      = ''

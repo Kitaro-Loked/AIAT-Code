@@ -3,22 +3,22 @@
 # ============================================================================
 
 function Invoke-AIATSummarizerCall {
-    param($AppState, [string]$PromptText)
-    $p = Get-AIATEffectiveProfile $AppState
-    $eb = if ($p['ExtraBody']) { Copy-AIATTable $p['ExtraBody'] } else { @{} }
-    # 摘要请求不启用思考，节省时间并避免额外消耗
-    $eb['_omit_reasoning'] = $true
-    $p['ExtraBody'] = $eb
-    $savedP = $AppState.Profile
-    $AppState.Profile = $p
+    param($AppState, $PromptText, [string]$ExtraInstruction = '')
+    # 兼容保留旧接口，但改为“回放当前会话完整前缀 + 末尾追加摘要指令”以命中 KV cache
+    if (-not $AppState -or -not $AppState.Context) { return '' }
+    $ctx = $AppState.Context
+    $replayMsgs = Get-AIATMessages $ctx
+    $toolsForSum = if ($AppState.ToolsEnabled) { @(Get-AIATBuiltinTools -Mode $AppState.PermMode) } else { $null }
+    $instr = if ($PromptText -and -not $ExtraInstruction) { [string]$PromptText } else { Get-AIATCompactionInstruction $ExtraInstruction }
+    $msgs = @($replayMsgs) + @(@{ role = 'user'; content = $instr })
     try {
-        $res = Invoke-AIATStream -AppState $AppState -Messages @(@{ role = 'user'; content = $PromptText }) -Effort 'none' -MaxTokens 700
-        return $res.Content
-    } finally {
-        $AppState.Profile = $savedP
-    }
+        $Ctx.LastEstAtCall = Estimate-AIATContextTokens $Ctx
+        $res = Invoke-AIATStream -AppState $AppState -Messages $msgs -Tools $toolsForSum -Effort $AppState.Effort -MaxTokens 8192 -Renderer $null
+        if ($res.PromptTokens -gt 0) { $Ctx.LastRealPromptTok = [int64]$res.PromptTokens }
+        if ($res.ToolCalls -and $res.ToolCalls.Count -gt 0) { return '' }
+        return [string]$res.Content
+    } catch { return '' }
 }
-
 function Show-AIATLastThinking {
     param($AppState)
     if (-not $AppState.LastThinking -or -not $AppState.LastThinking.Trim()) {
@@ -55,7 +55,7 @@ function Invoke-AIATSlashCommand {
                 ('上下文 / 指标 / 思考查看:'),
                 ('  /context               查看上下文窗口、预算、实时占有率(%)、最大输出与 M Token'),
                 ('  /stats                 查看会话累计 M Token、输出速度、缓存命中率与压缩次数'),
-                ('  /compact [补充要求]     立即手动压缩上下文（默认贴近模型最大窗口自动压缩）'),
+                ('  /compact [补充要求]     立即手动压缩（默认占用 50% 提前自动压缩；/compact auto 0.5 或 off 持久化设置）'),
                 ('  /think [full|compact|none]  切换思考过程显示方式；不带参数时展开上一轮完整思考'),
                 (''),
                 ('工具 / MCP:'),
@@ -155,14 +155,27 @@ function Invoke-AIATSlashCommand {
                 ("累计 M Token  : " + $cumM + " (" + ('{0:N0}' -f ($Ctx.TotalPrompt + $Ctx.TotalOut)) + " tokens)"),
                 ("存储根目录    : " + $AppState.StorageDir),
                 ("会话存档文件  : " + $Ctx.LastSummaryPath + $(if ($Ctx.SaveSession) { '' } else { ' (未启用JSON保存)' })),
-                ("摘要预览      : " + $(if ($Ctx.Summary) { (Format-TruncateWidth ($Ctx.Summary -replace '\s+', ' ') 120) } else { '(暂无摘要，上下文默认直接使用最大窗口)' }))
+                ("摘要预览      : " + $(if ($Ctx.Summary) { (Format-TruncateWidth ($Ctx.Summary -replace '\s+', ' ') 120) } else { '(暂无摘要，上下文默认直接使用最大窗口)' })),
+                ("主动压缩策略   : " + $(if ($AppState.AutoCompact -ne $false) { '开启（占用 ' + [int]($AppState.CompactAtRatio * 100) + '% 提前触发，压缩保留约 ' + [int]($AppState.CompactRetainRatio * 100) + '% 原文尾窗；先精简旧工具输出再摘要）' } else { '关闭（仅溢出重试兜底）' }))
             )
             Draw-Box -Title ' 当前上下文与最大窗口状态 ' -Lines $lines -BorderColor 'Blue'
             return $true
         }
         '/compact' {
-            Write-Line (C '  正在压缩上下文...' 'Cyan')
-            [void](Invoke-AIATCompaction -Ctx $Ctx -Reason 'manual' -ExtraInstruction $arg -SummarizerFn { param($m) Invoke-AIATSummarizerCall $AppState $m }.GetNewClosure())
+            if ($arg -match '^(auto|on|off)\s*') {
+                if ($arg -match '^(auto\s+)?off$') { $AppState.AutoCompact = $false }
+                elseif ($arg -match '^(auto\s+)?on$') { $AppState.AutoCompact = $true }
+                elseif ($arg -match 'auto\s+([0-9.]+)') {
+                    $rv = [double]$Matches[1]
+                    if ($rv -gt 1) { $rv = $rv / 100.0 }
+                    if ($rv -ge 0.1 -and $rv -le 0.95) { $AppState.CompactAtRatio = $rv }
+                }
+                Save-AIATCurrentProfileToSettings $AppState | Out-Null
+                Write-Line (C ("  自动压缩已持久化: " + $(if ($AppState.AutoCompact) { "开启，窗口预算占比 $([int]($AppState.CompactAtRatio*100))% 提前触发，保留尾窗 $([int]($AppState.CompactRetainRatio*100))%" } else { '关闭' })) 'Green')
+                return $true
+            }
+            Write-Line (C '  正在使用缓存复用模式压缩上下文...' 'Cyan')
+            [void](Invoke-AIATCompaction -Ctx $Ctx -AppState $AppState -Reason 'manual' -ExtraInstruction $arg)
             return $true
         }
         '/tools' {
@@ -214,16 +227,17 @@ function Invoke-AIATSlashCommand {
         '/limits' {
             if ($arg -match '^(tool_timeout|timeout)\s+(\d+)$') { $AppState.ToolTimeoutSec = [int]$Matches[2]; $script:AIATToolTimeoutSec = [int]$Matches[2] }
             elseif ($arg -match '^(result_chars|chars)\s+(\d+)$') { $AppState.ToolResultMaxChars = [int]$Matches[2]; $script:AIATToolMaxChars = [int]$Matches[2] }
-            elseif ($arg -match '^(compact|auto_compact)\s+(on|off|true|false)$') { $AppState.AutoCompact = ($Matches[2] -in 'on','true') }
-            elseif ($arg -match '^(ratio|compact_ratio)\s+([0-9.]+)$') { $AppState.CompactAtRatio = [double]$Matches[2] }
+            elseif ($arg -match '^(compact|auto_compact)\s+(on|off|true|false)$') { $AppState.AutoCompact = ($Matches[2] -in 'on','true'); Save-AIATCurrentProfileToSettings $AppState | Out-Null }
+            elseif ($arg -match '^(ratio|compact_ratio)\s+([0-9.]+)$') { $AppState.CompactAtRatio = [double]$Matches[2]; Save-AIATCurrentProfileToSettings $AppState | Out-Null }
+            elseif ($arg -match '^(retain|retain_ratio)\s+([0-9.]+)$') { $AppState.CompactRetainRatio = [double]$Matches[2]; Save-AIATCurrentProfileToSettings $AppState | Out-Null }
             $ttxt = if ($AppState.ToolTimeoutSec -gt 0) { "$($AppState.ToolTimeoutSec)s" } else { '不限时(直到命令结束)' }
             $ct = if ($null -ne $AppState.ToolResultMaxChars -and [int]$AppState.ToolResultMaxChars -gt 0) { "$($AppState.ToolResultMaxChars) chars" } else { '不截断(完整返回)' }
-            $cstate = if ($AppState.AutoCompact -eq $false) { '关闭(仅在窗口物理写满时报错后重试压缩)' } else { '开启(约 ' + $(if ($AppState.CompactAtRatio -gt 0) { [int]($AppState.CompactAtRatio*100) } else { 92 }) + '% 窗口占比时压缩)' }
+            $cstate = if ($AppState.AutoCompact -eq $false) { '关闭(仅在窗口物理写满时报错后重试压缩)' } else { 'DSH式主动压缩: ' + [int]($AppState.CompactAtRatio*100) + '% 提前触发 → 压缩保留 ' + [int]($AppState.CompactRetainRatio*100) + '% 尾窗' }
             Draw-Box -Title ' AIAT 自由度 / 限制设置（默认全部不限） ' -Lines @(
                 ("工具调用轮次上限 : " + $(if ([int]$AppState.MaxAgentSteps -le 0) { '不限次数 (∞)   /steps <数字> 可设上限' } else { "$($AppState.MaxAgentSteps)   (/steps 0 解除)" })),
                 ("Shell 命令超时   : " + $ttxt + "   (/limits timeout <秒> 修改，0=不限)"),
                 ("工具返回截断     : " + $ct + "   (/limits chars <字符数> 修改，0=不截断)"),
-                ("上下文自动保护   : " + $cstate + "   (/limits ratio 0.95 调整占比)"),
+                ("上下文自动保护   : " + $cstate + "   (/limits ratio 0.5 或 retain 0.16 调整并保存)")
                 ("权限模式         : " + $AppState.PermMode + "   (/mode auto 自动执行全部工具)")
             ) -BorderColor 'Green'
             return $true
@@ -264,13 +278,9 @@ function Invoke-AIATAgentTurn {
     )
     $Ctx = $AppState.Context
 
-    # 1) 自动上下文压缩检查（默认预算=最大上下文窗口，占用 85% 时压缩）
-    $estBefore = Estimate-AIATContextTokens $Ctx
-    $effBudget = [int64]$Ctx.BudgetTokens
-    if ($AppState.ContextWindow -gt 0 -and ($effBudget -le 0 -or $effBudget -gt $AppState.ContextWindow)) { $effBudget = [int64]$AppState.ContextWindow }
-    if ($Ctx.Messages.Count -gt 0 -and ($estBefore -gt [int]($effBudget * 0.85) -or ($Ctx.MaxMessages -gt 0 -and $Ctx.Messages.Count -ge $Ctx.MaxMessages))) {
-        Write-Line (C "  ↻ 上下文接近预算 (估算 $estBefore tok / 阈值 $([int]($effBudget * 0.85)) tok)，正在自动压缩旧历史..." 'Yellow')
-        [void](Invoke-AIATCompaction -Ctx $Ctx -Reason 'auto' -SummarizerFn { param($m) Invoke-AIATSummarizerCall $AppState $m }.GetNewClosure())
+    # 1) 用户轮次边界的主动压力检查（DSH 默认 50% 触发，先裁剪工具输出，需要时再走缓存复用摘要）
+    if ($AppState.AutoCompact -ne $false) {
+        [void](Invoke-AIATAutoCompactCheck -AppState $AppState -Reason 'pre-turn')
     }
 
     [void]$Ctx.Messages.Add(@{ role = 'user'; content = $UserText })
@@ -297,19 +307,9 @@ function Invoke-AIATAgentTurn {
         Write-Line ('  ' + (C '● AIAT' 'BrightCyan') + (C (" · $protoLabel · effort=$($AppState.Effort) · 最大输出 $outMaxTxt") 'Gray') + $(if ($step -gt 1) { $roundTxt = if ($maxSteps -le 0) { "  [工具轮次 $step · 不限]" } else { "  [工具轮次 $step/$maxSteps]" }; (C $roundTxt 'DarkGray') } else { '' }))
 
         try {
-            # 工具循环内的上下文保护：只按模型真实窗口占比触发（不限制工具步数）
-            if ($AppState.AutoCompact -ne $false -and $Ctx.Messages.Count -gt 2) {
-                $inRatio = if ($AppState.CompactAtRatio -gt 0) { [double]$AppState.CompactAtRatio } else { 0.92 }
-                $inWin = [int64]$AppState.ContextWindow
-                if ($inWin -le 0) { $inWin = 128000 }
-                $inBud = [int64]$Ctx.BudgetTokens
-                if ($inBud -gt 0 -and $inBud -lt $inWin) { $inWin = $inBud }
-                $inEst = Estimate-AIATContextTokens $Ctx
-                if ($inEst -gt [int64]($inWin * $inRatio)) {
-                    Write-Line (C "  ↻ 工具循环上下文占用约 $([Math]::Round($inEst*100.0/$inWin,1))%，自动折叠早期历史后继续（不中断任务）..." 'Yellow')
-                    [void](Invoke-AIATCompaction -Ctx $Ctx -Reason 'auto-loop' -SummarizerFn { param($m) Invoke-AIATSummarizerCall $AppState $m }.GetNewClosure())
-                    Save-AIATContext $Ctx
-                }
+            # 每个 step 发送前测量上下文压力（DSH agent/pre-step）：达到阈值提前压缩，绝不等窗口写满
+            if ($AppState.AutoCompact -ne $false) {
+                [void](Invoke-AIATAutoCompactCheck -AppState $AppState -Reason $(if ($step -eq 1) { 'step-pressure' } else { 'tool-loop-pressure' }))
             }
             $msgs = Get-AIATMessages $Ctx
             $res = Invoke-AIATStream -AppState $AppState -Messages $msgs -Tools $tools -Effort $AppState.Effort -MaxTokens $AppState.MaxOutputTokens -Renderer $R
@@ -321,7 +321,7 @@ function Invoke-AIATAgentTurn {
                 $Ctx['__ctxRetried'] = $true
                 Write-Line (C '  ↻ 上游返回上下文超限，自动压缩早期历史并立即重试本轮请求...' 'Yellow')
                 try {
-                    [void](Invoke-AIATCompaction -Ctx $Ctx -Reason 'overflow-retry' -KeepTurnsOverride 2 -SummarizerFn { param($m) Invoke-AIATSummarizerCall $AppState $m }.GetNewClosure())
+                    [void](Invoke-AIATCompaction -Ctx $Ctx -AppState $AppState -Reason 'overflow-retry' -KeepTurnsOverride 2)
                 } catch {
                     # 兜底硬截断最早的一半非系统消息（按完整 user 轮次组切，避免拆散 tool_calls）
                     $groupsAll = @(Group-AIATMessagesByUserTurn $Ctx.Messages)

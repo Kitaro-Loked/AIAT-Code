@@ -23,7 +23,7 @@ Written from scratch for **Windows PowerShell 5.1+** (no external dependencies, 
   - Streaming thinking blocks with three display modes: `full`, `compact`, `none` (`/think`). Type `/think` to expand the previous turn's full reasoning.
   - Per-turn metrics: cumulative M tokens (plus exact count), prompt & cache-hit tokens, output tok/s, context occupancy %, TTFT and total latency.
 - **Context management & local storage**:
-  - Configurable context budget and automatic/manual compaction (`/compact`, `/context`).
+  - Proactive cache-aware compaction (DSH-style pressure check, tool-result pruning first, KV-cache-reusing summarizer, checkpoint prewarm; `/compact auto`, `/compact`, `/context`).
   - Custom storage directory (`/storage <dir>` or `/settings` item 8):
     - `streams/<session_id>_thinking.log` and `<session_id>_output.log` — live appended reasoning and output streams.
     - `sessions/<session_id>.json` — full session and summary archive.
@@ -83,6 +83,7 @@ powershell -ExecutionPolicy Bypass -File .\aiat.ps1 -ConnectMcp
 | `/storage [path]` | View or change local storage root directory (thinking logs, sessions, metrics) |
 | `/context` | Show current context usage, window size, budget, occupancy % |
 | `/compact [extra instructions]` | Compact older conversation history into a summary |
+| `/compact auto <on\|off\|0.1-0.95>` | Enable/disable proactive auto-compaction or set threshold ratio (default 0.5, persisted) |
 | `/think [full\|compact\|none]` | Toggle reasoning display mode; with no arg, prints previous turn's full thinking |
 | `/mode [auto\|manual\|read-only]` | Switch tool permission mode |
 | `/tools` | List available built-in and MCP tools |

@@ -148,6 +148,13 @@ function Read-AIATSettings {
         if (-not $s.Ui.ContainsKey('HudRefreshMs')) { $s.Ui['HudRefreshMs'] = 120 }
         if (-not $s.Ui.ContainsKey('ShowFooterBar')) { $s.Ui['ShowFooterBar'] = $true }
     }
+    if (-not $s.ContainsKey('Compact') -or -not ($s.Compact -is [hashtable])) {
+        $s['Compact'] = @{ Enabled = $true; ThresholdRatio = 0.5; RetainRatio = 0.16 }
+    } else {
+        if (-not $s.Compact.ContainsKey('Enabled')) { $s.Compact['Enabled'] = $true }
+        if (-not $s.Compact.ContainsKey('ThresholdRatio')) { $s.Compact['ThresholdRatio'] = 0.5 }
+        if (-not $s.Compact.ContainsKey('RetainRatio')) { $s.Compact['RetainRatio'] = 0.16 }
+    }
     foreach ($k in @($s.Profiles.Keys)) {
         $p = $s.Profiles[$k]
         if (-not ($p -is [hashtable])) { $s.Profiles[$k] = New-AIATDefaultProfile $k; continue }
@@ -458,6 +465,10 @@ function Save-AIATCurrentProfileToSettings($AppState) {
     $s.Storage['SaveOutput'] = [bool]$AppState.StorageSaveOutput
     $s.Storage['SaveWireLog'] = [bool]$AppState.StorageSaveWire
     if ($AppState.Context) { $s.Storage['SaveSession'] = [bool]$AppState.Context.SaveSession }
+    if (-not $s.ContainsKey('Compact') -or -not ($s.Compact -is [hashtable])) { $s['Compact'] = @{} }
+    if ($null -ne $AppState.AutoCompact) { $s.Compact['Enabled'] = [bool]$AppState.AutoCompact }
+    if ($AppState.CompactAtRatio -gt 0) { $s.Compact['ThresholdRatio'] = [double]$AppState.CompactAtRatio }
+    if ($AppState.CompactRetainRatio -gt 0) { $s.Compact['RetainRatio'] = [double]$AppState.CompactRetainRatio }
     [void](Write-AIATSettings $s)
     $AppState.Settings = $s
     return $true
